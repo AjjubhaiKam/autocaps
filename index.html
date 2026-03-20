@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Auto Captions Green Screen Video</title>
+    <style>
+        body { font-family: Arial; max-width: 800px; margin: auto; padding: 20px; background: #111; color: #eee; }
+        input, button { width: 100%; padding: 10px; margin: 10px 0; background: #222; border: 1px solid #444; color: white; }
+        button { background: #2a7; cursor: pointer; font-weight: bold; }
+        button:disabled { background: #555; cursor: not-allowed; }
+        #status { background: #333; padding: 10px; border-radius: 5px; white-space: pre-wrap; }
+        #download { margin-top: 20px; }
+        a { color: #2a7; }
+        .note { background: #224; padding: 10px; border-left: 4px solid #2a7; }
+    </style>
+</head>
+<body>
+    <h1>🎬 Auto Captions Green Screen Video Generator</h1>
+    <div class="note">
+        <strong>Kaise kaam karta hai:</strong> 
+        <ul>
+            <li>MP3/WAV file upload karo</li>
+            <li>Hugging Face API token daalo (free)</li>
+            <li>Video generate karo jisme green background pe bright captions honge (random colours, sirf green nahi)</li>
+            <li>Har caption 1-2 words ka hoga, animation ke saath (fade in/out)</li>
+            <li>Output WebM video milega jise tu apne video ke upar chroma key se laga sakta hai</li>
+        </ul>
+    </div>
+
+    <label>Hugging Face API Token:</label>
+    <input type="text" id="token" placeholder="hf_xxxxxxxxxxxxxxxxxxxxxxxx" />
+
+    <label>Audio File (MP3/WAV):</label>
+    <input type="file" id="audioFile" accept=".mp3,.wav" />
+
+    <button id="generateBtn" onclick="startGeneration()">🚀 Generate Video</button>
+
+    <div id="status">Ready</div>
+    <div id="download"></div>
+
+    <script>
+        // ---------- Global Variables ----------
+        let audioContext = null;
+        let audioBuffer = null;
+        let canvas = document.createElement('canvas');
+        canvas.width = 1280;
+        canvas.height = 720;
+        let ctx = canvas.getContext('2d');
+        let mediaStream = canvas.captureStream(30);
+        let mediaRecorder = null;
+        let recordedChunks = [];
+        let captionSegments = [];   // array of { start, end, text, color }
+        let totalDuration = 0;
+        let animationDuration = 0.2; // fade in/out seconds
+
+        // Bright colors except green (#00FF00)
+        const colors = [
+            '#FFFF00', // yellow
+            '#00FFFF', // cyan
+            '#FF00FF', // magenta
+            '#FFA500', // orange
+            '#FF4500', // orange red
+            '#FF1493', // deep pink
+            '#FFFFFF', // white
+            '#FFD700', // gold
+            '#7FFFD4', // aquamarine
+            '#F0E68C'  // khaki
+        ];
+
+        // ---------- Utility: format time ----------
+        function formatTime(seconds) {
+            let mins = Math.floor(seconds / 60);
+            let secs = Math.floor(seconds % 60);
+            let ms = Math.floor((seconds % 1) * 1000);
+            return `${mins}:${secs.toString().padStart(2,'0')}.${ms.toString().padStart(3,'0')}`;
+        }
+
+        // ---------- Main start function ----------
+        async function startGeneration() {
+            const token = document.getElementById('token').value.trim();
+            const fileInput = document.getElementById('audioFile');
+            const file = fileInput.files[0];
+            const statusDiv = document.getElementById('status');
+            const generateBtn = document.getElementById('generateBtn');
+
+            if (!token || !file) {
+                statusDiv.innerText = '❌ Please enter API token and select audio file.';
+                return;
+            }
+
+            generateBtn.disabled = true;
+            statusDiv.innerText = '⏳ Loading audio file...';
+
+            try {
+                // 1. Decode audio to get duration
+                const arrayBuffer = await file.arrayBuffer();
+                audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
+                totalDuration = audioBuffer.duration;
+                statusDiv.innerText += `\n✅ Audio loaded, duration: ${formatTime(totalDuration)}`;
+
+                // 2. Send to Whisper API for transcription with timestamps
+                statusDiv.innerText += `\n⏳ Transcribing audio via Hugging Face (may take 10-30 sec)...`;
+                const transcription = await transcribeWithWhisper(file, token);
+                statusDiv.innerText += `\n✅ Transcription received.`;
+
+                // 3. Process transcription into caption segments (1-2 words each)
+                captionSegments = processTranscription(transcription);
+                statusDiv.innerText += `\n✅ Caption segments: ${captionSegments.length}`;
+
+                // 4. Start video generation
+                statusDiv.innerText += `\n⏳ Generating video (${totalDuration.toFixed(1)} sec)...`;
+                await generateVideo();
+
+            } catch (err) {
+                statusDiv.innerText += `\n❌ Error: ${err.message}`;
+                generateBtn.disabled = false;
+            }
+        }
+
+        // ---------- Transcribe using Hugging Face Whisper ----------
+        async function transcribeWithWhisper(file, token) {
+            const model = 'openai/whisper-large-v3'; // can also use 'openai/whisper-small' for faster but less accurate
+            const url = `https://api-inference.huggingface.co/models/${model}`;
+
+            const formData = new FormData();
+            formData.append('file', file);
+            // Request word-level timestamps (chunks with timestamps)
+            formData.append('parameters', JSON.stringify({ return_timestamps: true }));
+
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${token}`
+                },
+                body: formData
+            });
+
+            if (!response.ok) {
+                const errorText = await response.text();
+                throw new Error(`API error (${response.status}): ${errorText}`);
+            }
+
+            const result = await response.json();
+            if (result.error) throw new Error(result.error);
+
+            // The response should have a 'chunks' array with { text, timestamp: [start, end] }
+            if (!result.chunks || result.chunks.length === 0) {
+                // fallback: create one chunk for full text (no timestamps) – not ideal but better than nothing
+                console.warn('No chunks with timestamps, using full text');
+                return { chunks: [{ text: result.text, timestamp: [0, totalDuration] }] };
+            }
+            return result;
+        }
+
+        // ---------- Process chunks into 1-2 word segments with interpolated timings ----------
+        function processTranscription(transcription) {
+            const chunks = transcription.chunks;
+            const segments = [];
+
+            for (let chunk of chunks) {
+                const text = chunk.text.trim();
+                const [start, end] = chunk.timestamp;
+                if (!text || start === undefined || end === undefined) continue;
+
+                const words = text.split(/\s+/).filter(w => w.length > 0);
+                if (words.length === 0) continue;
+
+                // If chunk has 1-2 words, keep as is
+                if (words.length <= 2) {
+                    segments.push({
+                        start: start,
+                        end: end,
+                        text: text,
+                        color: colors[Math.floor(Math.random() * colors.length)]
+                    });
+                } else {
+                    // Split into groups of 1-2 words and approximate timings
+                    const wordCount = words.length;
+                    const duration = end - start;
+                    const timePerWord = duration / wordCount;
+
+                    for (let i = 0; i < words.length; i += 2) {
+                        const groupWords = words.slice(i, i+2);
+                        const groupText = groupWords.join(' ');
+                        const groupStart = start + i * timePerWord;
+                        const groupEnd = start + (i + groupWords.length) * timePerWord;
+                        segments.push({
+                            start: groupStart,
+                            end: groupEnd,
+                            text: groupText,
+                            color: colors[Math.floor(Math.random() * colors.length)]
+                        });
+                    }
+                }
+            }
+
+            // Sort by start time (just in case)
+            segments.sort((a,b) => a.start - b.start);
+            return segments;
+        }
+
+        // ---------- Draw a single frame at given time ----------
+        function drawFrame(time) {
+            // Clear canvas with green background (chroma key)
+            ctx.fillStyle = '#00FF00';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Find active caption segment
+            let activeSegment = null;
+            for (let seg of captionSegments) {
+                if (time >= seg.start && time <= seg.end) {
+                    activeSegment = seg;
+                    break;
+                }
+            }
+
+            if (activeSegment) {
+                const seg = activeSegment;
+                const segDuration = seg.end - seg.start;
+                const elapsed = time - seg.start;
+
+                // Calculate opacity for fade in/out
+                let opacity = 1;
+                if (elapsed < animationDuration) {
+                    // fade in
+                    opacity = elapsed / animationDuration;
+                } else if (elapsed > segDuration - animationDuration) {
+                    // fade out
+                    opacity = Math.max(0, (segDuration - elapsed) / animationDuration);
+                }
+
+                // Random animation: slight scale based on time (optional)
+                const scale = 1 + 0.05 * Math.sin(elapsed * 10); // subtle pulse
+
+                // Draw text
+                ctx.save();
+                ctx.translate(canvas.width/2, canvas.height/2);
+                ctx.scale(scale, scale);
+                ctx.font = 'bold 80px Arial, sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillStyle = seg.color;
+                ctx.globalAlpha = opacity;
+                ctx.fillText(seg.text, 0, 0);
+                ctx.restore();
+            }
+        }
+
+        // ---------- Generate video using MediaRecorder ----------
+        function generateVideo() {
+            return new Promise((resolve, reject) => {
+                recordedChunks = [];
+                mediaRecorder = new MediaRecorder(mediaStream, { mimeType: 'video/webm' });
+
+                mediaRecorder.ondataavailable = (event) => {
+                    if (event.data.size > 0) recordedChunks.push(event.data);
+                };
+
+                mediaRecorder.onstop = () => {
+                    const blob = new Blob(recordedChunks, { type: 'video/webm' });
+                    const url = URL.createObjectURL(blob);
+                    const downloadDiv = document.getElementById('download');
+                    downloadDiv.innerHTML = `<a href="${url}" download="captions_${Date.now()}.webm">📥 Download Video (WebM)</a>`;
+                    document.getElementById('status').innerText += `\n✅ Video ready! Download link above.`;
+                    document.getElementById('generateBtn').disabled = false;
+                    resolve();
+                };
+
+                mediaRecorder.start();
+
+                const startTime = performance.now() / 1000;
+                let lastTime = 0;
+
+                // Use requestAnimationFrame to draw at 30fps (approx)
+                function drawLoop() {
+                    const now = (performance.now() / 1000) - startTime;
+                    const currentTime = Math.min(now, totalDuration);
+
+                    drawFrame(currentTime);
+
+                    if (currentTime < totalDuration) {
+                        requestAnimationFrame(drawLoop);
+                    } else {
+                        // Stop recording after last frame
+                        mediaRecorder.stop();
+                    }
+                }
+
+                // Start drawing loop
+                requestAnimationFrame(drawLoop);
+            });
+        }
+    </script>
+</body>
+</html>
